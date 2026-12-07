@@ -803,6 +803,31 @@
     color: rgba(248, 250, 252, 0.65);
 }
 
+.insight-report--good { border-color: rgba(74, 222, 128, 0.45); }
+.insight-report--warn { border-color: rgba(251, 191, 36, 0.55); }
+.insight-report--bad { border-color: rgba(248, 113, 113, 0.65); }
+.insight-report--good .insight-report__title { color: #86efac; }
+.insight-report--warn .insight-report__title { color: #fcd34d; }
+.insight-report--bad .insight-report__title { color: #fca5a5; }
+
+.insight-table--compact th,
+.insight-table--compact td {
+    padding: 0.4rem 0.3rem;
+    font-size: 0.82rem;
+    white-space: normal;
+    font-variant-numeric: tabular-nums;
+}
+
+.insight-table--compact td:first-child {
+    white-space: nowrap;
+}
+
+.burn-chart {
+    position: relative;
+    height: 220px;
+    margin-top: 0.5rem;
+}
+
 .insight-download {
     margin-top: 0.75rem;
     border: 1px solid rgba(99, 102, 241, 0.6);
@@ -2458,10 +2483,469 @@
             dom.heatHistoryDelta.title = 'Need indoor & outdoor data to compute delta';
         }
 
+        // ---- Burn quality (winter insights) --------------------------------------------
+        // The house is treated as one heat store that leaks to the outdoors at a rate
+        // proportional to (indoor - outdoor). The leak coefficient is fitted from the
+        // stretches where the house is cooling; adding that loss back to the measured
+        // indoor slope gives the heat the furnace is putting in at each moment.
+        // Each hump in that curve is a fire: its area is the heat it delivered and its
+        // peak is how hard it was burning. Load size varies, so quality is judged on a
+        // rolling average of the peak rate (damp wood smoulders, whatever the load).
+        const BURN = {
+            DAYS: 35,
+            STEP_MS: 15 * 60 * 1000,
+            ON_RATE: 0.3,      // °C/h of heat input that counts as "burning"
+            MIN_PEAK: 1.2,     // °C/h peak to count as a fire (sun, cooking stay below)
+            MIN_RISE: 0.8,     // °C indoor rise to count as a fire
+            ROLL: 7,           // fires in the rolling average
+            CACHE_MS: 10 * 60 * 1000
+        };
+        let burnCache = null;
+        let burnLoading = null;
+        let burnChart = null;
+        let burnRenderedKey = null;
+
+        async function loadBurnAnalysis() {
+            if (burnCache && Date.now() - burnCache.at < BURN.CACHE_MS) {
+                return burnCache.analysis;
+            }
+            if (burnLoading) {
+                return burnLoading;
+            }
+            burnLoading = (async () => {
+                const end = new Date();
+                const start = new Date(end.getTime() - BURN.DAYS * 24 * 60 * 60 * 1000);
+                const indoorFeed = FEEDS.find(item => item.id === 'home.temperature');
+                const adjust = indoorFeed ? feedAdjuster(indoorFeed) : (v => v);
+                const bucketSec = BURN.STEP_MS / 1000;
+                const [indoor, outdoor] = await Promise.all([
+                    SensorHub.history('home.temperature', { start, end, bucketSec }),
+                    SensorHub.history('outdoor.temperature', { start, end, bucketSec })
+                ]);
+                const analysis = analyzeBurns(
+                    indoor.map(p => ({ timestamp: p.timestamp, value: adjust(p.value) })),
+                    outdoor
+                );
+                burnCache = { at: Date.now(), analysis };
+                return analysis;
+            })();
+            try {
+                return await burnLoading;
+            } finally {
+                burnLoading = null;
+            }
+        }
+
+        function analyzeBurns(indoor, outdoor) {
+            const step = BURN.STEP_MS;
+            if (!Array.isArray(indoor) || indoor.length < 96) {
+                return null;
+            }
+            const t0 = Math.floor(indoor[0].timestamp / step) * step;
+            const t1 = indoor[indoor.length - 1].timestamp;
+            const n = Math.floor((t1 - t0) / step) + 1;
+            const grid = Array.from({ length: n }, (_, i) => t0 + i * step);
+            const place = series => {
+                const out = new Array(n).fill(NaN);
+                series.forEach(p => {
+                    const i = Math.round((p.timestamp - t0) / step);
+                    if (i >= 0 && i < n && Number.isFinite(p.value)) out[i] = p.value;
+                });
+                return fillShortGaps(out, 4);
+            };
+            const tin = place(indoor);
+            const tout = place(outdoor || []);
+            // 45-minute centred smoothing, then slope in °C/h.
+            const smooth = tin.map((_, i) => {
+                const w = [tin[i - 1], tin[i], tin[i + 1]].filter(Number.isFinite);
+                return w.length ? w.reduce((a, b) => a + b, 0) / w.length : NaN;
+            });
+            const perHour = 3600000 / step;
+            const slope = smooth.map((_, i) => {
+                const a = smooth[Math.max(i - 1, 0)];
+                const b = smooth[Math.min(i + 1, n - 1)];
+                const span = Math.min(i + 1, n - 1) - Math.max(i - 1, 0);
+                return span > 0 ? ((b - a) / span) * perHour : NaN;
+            });
+            const gap = tin.map((v, i) => v - tout[i]);
+
+            // Fit slope = -k * gap + b over the cooling stretches.
+            let sx = 0, sy = 0, sxx = 0, sxy = 0, m = 0;
+            for (let i = 0; i < n; i++) {
+                if (Number.isFinite(gap[i]) && Number.isFinite(slope[i]) && slope[i] < 0.05) {
+                    sx += gap[i]; sy += slope[i]; sxx += gap[i] * gap[i]; sxy += gap[i] * slope[i]; m++;
+                }
+            }
+            let k = 0.015;
+            let b = 0;
+            if (m > 50) {
+                const denom = m * sxx - sx * sx;
+                if (denom > 0) {
+                    const a = (m * sxy - sx * sy) / denom;
+                    if (-a > 0.002 && -a < 0.2) {
+                        k = -a;
+                        b = (sy - a * sx) / m;
+                    }
+                }
+            }
+            const input = grid.map((_, i) => {
+                const v = slope[i] + k * gap[i] - b;
+                return Number.isFinite(v) ? v : 0;
+            });
+
+            // Humps of heat input; bridge pauses up to 45 minutes.
+            const on = input.map(v => v > BURN.ON_RATE);
+            const fires = [];
+            for (let i = 0; i < n;) {
+                if (!on[i]) { i++; continue; }
+                let j = i;
+                while (j < n && (on[j] || on.slice(j + 1, j + 4).some(Boolean))) j++;
+                if (j - i >= 3 && i > 1) {
+                    const from = i - 1;
+                    const to = Math.min(j, n - 1);
+                    let heat = 0, peak = 0, maxT = -Infinity, outSum = 0, outN = 0;
+                    for (let x = from; x <= to; x++) {
+                        heat += Math.max(input[x], 0) / perHour;
+                        peak = Math.max(peak, input[x]);
+                        if (Number.isFinite(smooth[x])) maxT = Math.max(maxT, smooth[x]);
+                        if (Number.isFinite(tout[x])) { outSum += tout[x]; outN++; }
+                    }
+                    const rise = maxT - smooth[from];
+                    if (peak >= BURN.MIN_PEAK && rise >= BURN.MIN_RISE) {
+                        fires.push({
+                            start: grid[i],
+                            heat,
+                            peak,
+                            hours: (j - i) / perHour,
+                            rise,
+                            outdoor: outN ? outSum / outN : null,
+                            ongoing: j >= n - 1
+                        });
+                    }
+                }
+                i = j;
+            }
+
+            const done = fires.filter(f => !f.ongoing);
+            const median = arr => {
+                const s = arr.slice().sort((a, c) => a - c);
+                return s.length ? (s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2) : null;
+            };
+            // "Usual" = fires before the current rolling window, so a bad week doesn't redefine normal.
+            const reference = done.length >= BURN.ROLL + 5 ? done.slice(0, -BURN.ROLL) : done;
+            const usualPeak = median(reference.map(f => f.peak));
+            const usualHeat = median(reference.map(f => f.heat));
+            done.forEach((f, idx) => {
+                f.peakRatio = usualPeak ? f.peak / usualPeak : null;
+                f.heatRatio = usualHeat ? f.heat / usualHeat : null;
+                const slow = f.peakRatio !== null && f.peakRatio < 0.7;
+                const small = f.heatRatio !== null && f.heatRatio < 0.7;
+                f.verdict = slow && small ? 'poor' : slow ? 'slow' : small ? 'small' : 'good';
+                if (idx >= BURN.ROLL - 1) {
+                    const w = done.slice(idx - BURN.ROLL + 1, idx + 1);
+                    f.rollPeak = w.reduce((s, x) => s + x.peak, 0) / w.length;
+                    f.rollHeat = w.reduce((s, x) => s + x.heat, 0) / w.length;
+                }
+            });
+
+            // Daily balance: heat the house lost vs heat the fires put in (Toronto days).
+            const dayKey = ts => new Date(ts).toLocaleDateString('en-CA', { timeZone: 'America/Toronto' });
+            const days = new Map();
+            grid.forEach((ts, i) => {
+                if (!Number.isFinite(gap[i])) return;
+                const key = dayKey(ts);
+                if (!days.has(key)) days.set(key, { key, needed: 0, delivered: 0, fires: 0, poor: 0, firstTs: ts, outSum: 0, outN: 0 });
+                const d = days.get(key);
+                d.needed += Math.max(k * gap[i] - b, 0) / perHour;
+                if (Number.isFinite(tout[i])) { d.outSum += tout[i]; d.outN++; }
+            });
+            fires.forEach(f => {
+                const d = days.get(dayKey(f.start));
+                if (!d) return;
+                d.delivered += f.heat;
+                d.fires += 1;
+                if (f.verdict === 'poor' || f.verdict === 'slow') d.poor += 1;
+            });
+
+            return {
+                fires,
+                done,
+                usualPeak,
+                usualHeat,
+                k,
+                days: Array.from(days.values()),
+                through: t1
+            };
+        }
+
+        function fillShortGaps(values, maxGap) {
+            const out = values.slice();
+            let i = 0;
+            while (i < out.length) {
+                if (Number.isFinite(out[i])) { i++; continue; }
+                let j = i;
+                while (j < out.length && !Number.isFinite(out[j])) j++;
+                const before = out[i - 1];
+                const after = out[j];
+                if (j - i <= maxGap && Number.isFinite(before) && Number.isFinite(after)) {
+                    for (let x = i; x < j; x++) {
+                        out[x] = before + (after - before) * ((x - i + 1) / (j - i + 1));
+                    }
+                }
+                i = j;
+            }
+            return out;
+        }
+
+        const BURN_VERDICTS = {
+            good: { label: 'Good', icon: '✓' },
+            small: { label: 'Small load', icon: '·' },
+            slow: { label: 'Slow to heat', icon: '!' },
+            poor: { label: 'Slow & weak', icon: '⚠' }
+        };
+
+        function formatFireWhen(ts) {
+            const date = new Date(ts);
+            const today = new Date();
+            const yesterday = new Date(Date.now() - 86400000);
+            const time = formatTime(date);
+            if (date.toDateString() === today.toDateString()) return `Today ${time}`;
+            if (date.toDateString() === yesterday.toDateString()) return `Yesterday ${time}`;
+            return `${date.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} ${time}`;
+        }
+
+        function formatFireShort(ts) {
+            const date = new Date(ts);
+            const time = date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+            const ageDays = (Date.now() - ts) / 86400000;
+            const day = date.toDateString() === new Date().toDateString()
+                ? 'Today'
+                : ageDays < 6
+                    ? date.toLocaleDateString([], { weekday: 'short' })
+                    : date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+            return `${day} ${time}`;
+        }
+
+        function buildBurnReports(a) {
+            if (!a || !a.done.length || !a.usualPeak) {
+                return [];
+            }
+            const reports = [];
+            const done = a.done;
+            const recent = done.slice(-BURN.ROLL);
+            const avgPeak = recent.reduce((s, f) => s + f.peak, 0) / recent.length;
+            const ratio = avgPeak / a.usualPeak;
+            const pct = Math.round((ratio - 1) * 100);
+            let status, advice, tone;
+            if (recent.length < BURN.ROLL) {
+                status = 'Not enough fires yet';
+                advice = `Scoring starts after ${BURN.ROLL} fires.`;
+                tone = 'neutral';
+            } else if (ratio >= 0.9) {
+                status = 'Burning well';
+                advice = 'Your fires are heating the house as fast as usual.';
+                tone = 'good';
+            } else if (ratio >= 0.75) {
+                status = 'A bit sluggish';
+                advice = 'Fires are warming the house more slowly than usual. Keep an eye on the wood.';
+                tone = 'warn';
+            } else {
+                status = 'Burning poorly';
+                advice = 'Fires are heating much more slowly than usual. That points to damp wood, low air, or ash or creosote build-up rather than load size.';
+                tone = 'bad';
+            }
+            reports.push({
+                id: 'burn-quality',
+                badge: 'Burn quality',
+                label: status,
+                tone,
+                summary: advice,
+                points: [
+                    { label: `Last ${recent.length} fires`, detail: `${formatNumber(avgPeak)}°C/h at peak` },
+                    { label: 'Your usual', detail: `${formatNumber(a.usualPeak)}°C/h` },
+                    { label: 'Difference', detail: `${pct > 0 ? '+' : ''}${pct}%` }
+                ],
+                render: el => renderBurnChart(el, a),
+                footer: 'Peak rate = how fast a fire warms the house at its hottest. A small load of dry wood still burns hot; damp wood smoulders, whatever the load.',
+                priority: 1
+            });
+
+            const latest = a.fires[a.fires.length - 1];
+            if (latest) {
+                const v = latest.ongoing ? null : BURN_VERDICTS[latest.verdict];
+                reports.push({
+                    id: 'burn-latest',
+                    badge: latest.ongoing ? 'Burning now' : 'Latest fire',
+                    label: formatFireWhen(latest.start),
+                    tone: latest.ongoing ? 'neutral' : latest.verdict === 'poor' || latest.verdict === 'slow' ? 'bad' : latest.verdict === 'small' ? 'warn' : 'good',
+                    summary: latest.ongoing
+                        ? `Burning for ${formatNumber(latest.hours)} h so far, peaking at ${formatNumber(latest.peak)}°C/h (usual ${formatNumber(a.usualPeak)}). Scored once it dies down.`
+                        : `${v.icon} ${v.label}: peaked at ${formatNumber(latest.peak)}°C/h (${Math.round(latest.peakRatio * 100)}% of usual) and delivered ${Math.round(latest.heatRatio * 100)}% of a usual fire's heat.`,
+                    points: [
+                        { label: 'Warmed the house', detail: `+${formatNumber(latest.rise)}°C` },
+                        { label: 'Burned for', detail: `${formatNumber(latest.hours)} h` },
+                        { label: 'Outside', detail: Number.isFinite(latest.outdoor) ? `${formatNumber(latest.outdoor)}°C` : '—' }
+                    ],
+                    priority: 2
+                });
+            }
+
+            const dayRows = a.days.slice(-7).reverse().map((d, idx) => {
+                const share = d.needed > 0.2 ? Math.round((d.delivered / d.needed) * 100) : null;
+                return [
+                    idx === 0 ? 'Today' : new Date(d.firstTs).toLocaleDateString([], { weekday: 'short', day: 'numeric' }),
+                    String(d.fires) + (d.poor ? ` (${d.poor} slow)` : ''),
+                    share === null ? '—' : `${share}%`,
+                    d.outN ? `${(d.outSum / d.outN).toFixed(0)}°` : '—'
+                ];
+            });
+            reports.push({
+                id: 'burn-days',
+                badge: 'Keeping up',
+                label: 'Heat in vs heat lost',
+                summary: 'How much of the heat the house lost to the outdoors each day your fires put back. Under 100% means the house ran cooler.',
+                table: { headers: ['Day', 'Fires', 'Kept up', 'Outside'], rows: dayRows, compact: true },
+                priority: 3
+            });
+
+            const fireRows = done.slice(-14).reverse().map(f => {
+                const v = BURN_VERDICTS[f.verdict];
+                return [
+                    formatFireShort(f.start),
+                    `${v.icon} ${v.label}`,
+                    `${Math.round(f.peakRatio * 100)}%`,
+                    `${Math.round(f.heatRatio * 100)}%`
+                ];
+            });
+            reports.push({
+                id: 'burn-log',
+                badge: 'Fire log',
+                label: 'Recent fires',
+                summary: 'Each fire compared with your usual. Speed = peak heating rate, heat = total warmth delivered. One fire is just one load; the trend above is what to watch.',
+                table: { headers: ['Fire', 'Verdict', 'Speed', 'Heat'], rows: fireRows, compact: true },
+                priority: 4
+            });
+            return reports;
+        }
+
+        function renderBurnChart(container, a) {
+            const wrap = document.createElement('div');
+            wrap.className = 'burn-chart';
+            const canvas = document.createElement('canvas');
+            canvas.setAttribute('aria-label', 'Peak heating rate of each fire with the rolling average');
+            wrap.appendChild(canvas);
+            container.appendChild(wrap);
+            if (burnChart) {
+                burnChart.destroy();
+                burnChart = null;
+            }
+            if (typeof Chart === 'undefined') {
+                return;
+            }
+            const colorFor = f => f.verdict === 'poor' || f.verdict === 'slow'
+                ? 'rgba(248, 113, 113, 0.9)'
+                : 'rgba(248, 250, 252, 0.55)';
+            const firstTs = a.done[0].start;
+            burnChart = new Chart(canvas, {
+                type: 'line',
+                data: {
+                    datasets: [
+                        {
+                            label: 'Rolling average',
+                            data: a.done.filter(f => Number.isFinite(f.rollPeak)).map(f => ({ x: f.start, y: f.rollPeak })),
+                            borderColor: '#fb923c',
+                            backgroundColor: '#fb923c',
+                            borderWidth: 3,
+                            pointRadius: 0,
+                            tension: 0.3
+                        },
+                        {
+                            label: 'Each fire',
+                            data: a.done.map(f => ({ x: f.start, y: f.peak })),
+                            showLine: false,
+                            pointRadius: 3.5,
+                            pointBackgroundColor: a.done.map(colorFor),
+                            pointBorderWidth: 0
+                        },
+                        {
+                            label: 'Usual',
+                            data: [{ x: firstTs, y: a.usualPeak }, { x: a.through, y: a.usualPeak }],
+                            borderColor: 'rgba(248, 250, 252, 0.35)',
+                            borderDash: [5, 5],
+                            borderWidth: 1.5,
+                            pointRadius: 0
+                        }
+                    ]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    animation: false,
+                    plugins: {
+                        legend: { labels: { color: 'rgba(248,250,252,0.75)', boxWidth: 12, font: { size: 11 } } },
+                        tooltip: {
+                            callbacks: {
+                                title: items => formatFireWhen(items[0].parsed.x),
+                                label: item => `${item.dataset.label}: ${formatNumber(item.parsed.y)}°C/h`
+                            }
+                        }
+                    },
+                    scales: {
+                        x: {
+                            type: 'time',
+                            time: { unit: 'week', displayFormats: { week: 'MMM d' } },
+                            ticks: { color: 'rgba(248,250,252,0.6)', maxTicksLimit: 6 },
+                            grid: { color: 'rgba(248,250,252,0.06)' }
+                        },
+                        y: {
+                            beginAtZero: true,
+                            title: { display: true, text: '°C/h at peak', color: 'rgba(248,250,252,0.6)' },
+                            ticks: { color: 'rgba(248,250,252,0.6)' },
+                            grid: { color: 'rgba(248,250,252,0.08)' }
+                        }
+                    }
+                }
+            });
+        }
+
+        async function renderBurnInsights() {
+            const cached = burnCache?.analysis;
+            if (!cached && !burnRenderedKey) {
+                dom.insightsGrid.innerHTML = '<p class="insight-empty">Scoring your fires…</p>';
+            }
+            let analysis;
+            try {
+                analysis = await loadBurnAnalysis();
+            } catch (error) {
+                console.warn('Burn analysis failed', error);
+                if (!burnRenderedKey) {
+                    dom.insightsGrid.innerHTML = '<p class="insight-empty">Couldn’t load fire history.</p>';
+                }
+                return;
+            }
+            if (currentSeasonMode === 'summer') {
+                return;
+            }
+            const key = analysis ? `${analysis.through}:${analysis.fires.length}` : 'none';
+            if (key === burnRenderedKey && dom.insightsGrid.querySelector('[data-insight-id="burn-quality"]')) {
+                return;
+            }
+            burnRenderedKey = key;
+            if (dom.insightsSummary && analysis) {
+                dom.insightsSummary.textContent = `${analysis.done.length} fires over the last ${BURN.DAYS} days · updated ${formatTime(analysis.through)}`;
+            }
+            renderInsightReports(buildBurnReports(analysis));
+        }
+
         function updateInsights(feeds, weather, temperatureHistory) {
             if (!dom.insightsGrid) {
                 return;
             }
+            if (currentSeasonMode !== 'summer') {
+                renderBurnInsights();
+                return;
+            }
+            burnRenderedKey = null;
 
             const temperatureFeed = feeds.find(feed => feed.id === 'home.temperature');
             const humidityFeed = feeds.find(feed => feed.id === 'home.humidity');
@@ -2540,7 +3024,7 @@
             dom.insightsGrid.innerHTML = '';
             sortedItems.forEach(item => {
                 const report = document.createElement('article');
-                report.className = `insight-report${item.variant ? ` insight-card--${item.variant}` : ''}`;
+                report.className = `insight-report${item.variant ? ` insight-card--${item.variant}` : ''}${item.tone ? ` insight-report--${item.tone}` : ''}`;
                 report.dataset.insightId = item.id;
 
                 const header = document.createElement('div');
@@ -2579,6 +3063,10 @@
                     report.appendChild(buildInsightTable(item.table));
                 }
 
+                if (typeof item.render === 'function') {
+                    item.render(report);
+                }
+
                 if (item.footer) {
                     const footer = document.createElement('p');
                     footer.className = 'insight-report__footer';
@@ -2603,7 +3091,7 @@
 
         function buildInsightTable(tableData) {
             const wrapper = document.createElement('div');
-            wrapper.className = 'insight-table';
+            wrapper.className = `insight-table${tableData.compact ? ' insight-table--compact' : ''}`;
             const table = document.createElement('table');
             const thead = document.createElement('thead');
             const headRow = document.createElement('tr');
