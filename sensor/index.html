@@ -2,14 +2,23 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Stonehedge</title>
+    <link rel="manifest" href="./manifest.webmanifest">
+    <meta name="theme-color" content="#0f172a">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Stonehedge">
+    <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+    <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Hepta+Slab:wght@400;500;600&display=swap" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
     <script src="./heat-timeline-utils.js"></script>
+    <script src="./hub-client.js"></script>
     <style>
         :root {
             color-scheme: light dark;
@@ -342,6 +351,41 @@
         }
         @media (min-width: 720px) {
             .wind-card { grid-column: span 2; }
+        }
+        @media (max-width: 640px) {
+            #outdoor-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+            .wind-card { grid-column: 1 / -1; padding: 1rem 0.9rem; }
+            .wind-card .metric-value { font-size: 2.2rem; }
+            .wind-card .wind-stats { gap: 0.9rem 1.4rem; }
+            .wind-card .wind-stat__value { font-size: 1rem; }
+        }
+        /* Installed app (standalone): keep content clear of the notch and home indicator. */
+        @media (display-mode: standalone) {
+            body {
+                padding-top: calc(env(safe-area-inset-top) + 0.5rem);
+                padding-bottom: env(safe-area-inset-bottom);
+                padding-left: env(safe-area-inset-left);
+                padding-right: env(safe-area-inset-right);
+            }
+        }
+        body.is-offline #status-message::before {
+            content: '';
+            display: inline-block;
+            width: 0.5rem;
+            height: 0.5rem;
+            margin-right: 0.4rem;
+            border-radius: 50%;
+            background: #f59e0b;
+        }
+        body.is-live #status-message::before {
+            content: '';
+            display: inline-block;
+            width: 0.5rem;
+            height: 0.5rem;
+            margin-right: 0.4rem;
+            border-radius: 50%;
+            background: #4ade80;
+            animation: wind-pulse 2s infinite;
         }
         .wind-live {
             display: inline-flex;
@@ -1066,47 +1110,20 @@
     </main>
 
     <script>
-        window.STONEHEDGE_HISTORY_URL = window.STONEHEDGE_HISTORY_URL
-            || 'https://us-central1-the-meeple-planner.cloudfunctions.net/adafruitHistory';
-window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
-            || 'https://us-central1-the-meeple-planner.cloudfunctions.net/meteoOutdoorHistory';
-    </script>
-    <script>
         const REFRESH_INTERVAL = 60000;
         const USERNAME = 'sblackt';
-        // Self-hosted sensor hub on Rodney (Adafruit-compatible, read-only, via Tailscale Funnel).
-        // Groups listed here are read from the hub; the rest still come from Adafruit IO until migrated.
-        const SENSOR_HUB_API = 'https://stonehedge.tail2c6181.ts.net/sensors/api/v2/sblackt';
-        const HUB_GROUPS = new Set(['bedroom', 'home', 'outdoor']);
-        function feedApiBase(feedId) {
-            const group = String(feedId).split('.')[0];
-            return HUB_GROUPS.has(group)
-                ? SENSOR_HUB_API
-                : `https://io.adafruit.com/api/v2/${encodeURIComponent(USERNAME)}`;
-        }
+        // All readings come from the self-hosted sensor hub on Rodney (see hub-client.js).
+        const LIVE_REFRESH_INTERVAL = 5 * 60000;   // full refresh cadence while the live stream is up
         const DATA_LIMIT = 288;
         const HISTORY_DAYS = 7;
         const TEMPERATURE_HISTORY_MAX_POINTS = 60000;
         const TEMPERATURE_HISTORY_LIMIT = TEMPERATURE_HISTORY_MAX_POINTS;
         const TEMPERATURE_HISTORY_START = new Date('2023-11-06T00:00:00Z');
-        const TEMPERATURE_HISTORY_CHUNK = 1000;
         const HISTORY_RANGE_OPTIONS = [
             { id: '24h', label: '24 hours', days: 1 },
             { id: '3d', label: '3 days', days: 3 },
             { id: '7d', label: '7 days', days: 7 }
         ];
-        // The Firebase history proxy only reads Adafruit; once home.* is on the hub, page the hub directly.
-        const HISTORY_API_ENDPOINT = HUB_GROUPS.has('home')
-            ? null
-            : (typeof window !== 'undefined' && window.STONEHEDGE_HISTORY_URL
-                ? window.STONEHEDGE_HISTORY_URL
-                : '/adafruitHistory');
-        const OUTDOOR_HISTORY_ENDPOINT = typeof window !== 'undefined' && window.STONEHEDGE_OUTDOOR_URL
-            ? window.STONEHEDGE_OUTDOOR_URL
-            : '/outdoorSamples';
-        const OUTDOOR_CACHE_KEY_PREFIX = 'stonehedgeOutdoorHistory';
-        const OUTDOOR_CACHE_TTL_MS = 10 * 60 * 1000;
-        const OUTDOOR_TIMELINE_VERSION = 'v1';
         const TIMELINE_RESOLUTION_MINUTES = 5;
         const INDOOR_ALIGNMENT_TOLERANCE_MS = 3 * 60 * 1000;
         const OUTDOOR_ALIGNMENT_TOLERANCE_MS = 15 * 60 * 1000;
@@ -1430,6 +1447,10 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
         let latestOutdoorSamples = null;
         let latestAirthingsFeeds = null;
         let latestOutdoorFeeds = null;
+        let latestBedroomHistory = null;
+        let liveStream = null;
+        let liveConnected = false;
+        let liveRenderTimer = null;
         let latestHeatTimeline = null;
         let heatHistoryChart = null;
         let selectedHistoryRange = HISTORY_RANGE_OPTIONS.find(option => option.id === '7d') || HISTORY_RANGE_OPTIONS[HISTORY_RANGE_OPTIONS.length - 1];
@@ -1458,7 +1479,14 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
             requestData(true);
             scheduleRefresh();
             startWindLive();
+            startLiveStream();
             document.addEventListener('visibilitychange', handleVisibilityChange);
+            window.addEventListener('online', () => { requestData(false); startLiveStream(); });
+            window.addEventListener('offline', renderStatus);
+            if ('serviceWorker' in navigator) {
+                navigator.serviceWorker.register('./sw.js', { scope: './' })
+                    .catch(error => console.warn('Service worker registration failed', error));
+            }
         }
 
         function applySeasonMode() {
@@ -1548,15 +1576,18 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
 
         function scheduleRefresh() {
             clearInterval(refreshTimer);
-            refreshTimer = setInterval(() => requestData(false), REFRESH_INTERVAL);
+            // Live readings arrive over the stream; the full refresh only tops up history and weather.
+            refreshTimer = setInterval(() => requestData(false), liveConnected ? LIVE_REFRESH_INTERVAL : REFRESH_INTERVAL);
         }
 
         function handleVisibilityChange() {
             if (document.hidden) {
                 clearInterval(refreshTimer);
+                stopLiveStream();
             } else {
                 requestData(false);
                 scheduleRefresh();
+                startLiveStream();
             }
         }
 
@@ -1573,6 +1604,7 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
                     fetchBedroomTemperatureHistory({ startDate: rangeStart })
                 ]);
                 latestHistory = history;
+                latestBedroomHistory = bedroomHistory;
                 const { timeline } = await refreshHeatHistoryContext(history);
                 const temperatureFeed = latestFeeds.find(feed => feed.id === 'home.temperature');
                 overlayBedroomOnTemperatureChart(bedroomHistory);
@@ -1642,123 +1674,36 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
             }
         }
 
-        async function loadOutdoorSamplesForRange({ startDate, endDate, rangeId }) {
+        async function loadOutdoorSamplesForRange({ startDate, endDate }) {
             if (!(startDate instanceof Date) || Number.isNaN(startDate.getTime()) || !(endDate instanceof Date) || Number.isNaN(endDate.getTime())) {
                 return [];
             }
-            const requestStart = startDate.getTime();
-            const requestEnd = endDate.getTime();
-            const cacheKey = buildOutdoorCacheKey(rangeId);
-            const cached = readOutdoorCache(cacheKey, requestStart, requestEnd);
-            if (cached) {
-                return cached.samples || [];
-            }
-            const samples = await fetchOutdoorSamples({
-                startDate,
-                endDate
-            });
-            writeOutdoorCache(cacheKey, {
-                samples,
-                rangeStart: requestStart,
-                rangeEnd: requestEnd
-            });
-            return samples;
+            return fetchOutdoorSamples({ startDate, endDate });
         }
 
-        function buildOutdoorCacheKey(rangeId) {
-            return `${OUTDOOR_CACHE_KEY_PREFIX}:${rangeId || 'custom'}:${OUTDOOR_TIMELINE_VERSION}`;
-        }
 
-        function readOutdoorCache(key, requestStart, requestEnd) {
-            if (typeof window === 'undefined' || !window.localStorage) {
-                return null;
-            }
-            try {
-                const raw = window.localStorage.getItem(key);
-                if (!raw) {
-                    return null;
-                }
-                const payload = JSON.parse(raw);
-                if (!payload || Date.now() - Number(payload.cachedAt) > OUTDOOR_CACHE_TTL_MS) {
-                    return null;
-                }
-                const cacheStart = Number(payload.rangeStart);
-                const cacheEnd = Number(payload.rangeEnd);
-                if (Number.isFinite(requestStart) && (!Number.isFinite(cacheStart) || cacheStart > requestStart + OUTDOOR_ALIGNMENT_TOLERANCE_MS)) {
-                    return null;
-                }
-                if (Number.isFinite(requestEnd) && (!Number.isFinite(cacheEnd) || cacheEnd < requestEnd - OUTDOOR_ALIGNMENT_TOLERANCE_MS)) {
-                    return null;
-                }
-                return payload;
-            } catch (error) {
-                console.warn('Unable to read outdoor cache', error);
-                return null;
-            }
-        }
 
-        function writeOutdoorCache(key, payload) {
-            if (typeof window === 'undefined' || !window.localStorage) {
-                return;
-            }
-            try {
-                window.localStorage.setItem(key, JSON.stringify({
-                    ...payload,
-                    cachedAt: Date.now()
-                }));
-            } catch (error) {
-                console.warn('Unable to cache outdoor samples', error);
-            }
-        }
+
+
+
 
         async function fetchOutdoorSamples({ startDate, endDate }) {
             if (!startDate || !endDate) return [];
             try {
-                return await fetchOutdoorAdafruitHistory({ startDate, endDate });
+                // Averaged on the hub to the timeline resolution: one point per step instead of one per minute.
+                const points = await SensorHub.history('outdoor.temperature', {
+                    start: startDate,
+                    end: endDate,
+                    bucketSec: TIMELINE_RESOLUTION_MINUTES * 60
+                });
+                return points.map(point => ({ value: point.value, timestamp: point.timestamp, wind_kph: null }));
             } catch (error) {
-                console.warn('Outdoor Adafruit fetch failed', error);
+                console.warn('Outdoor history fetch failed', error);
                 return [];
             }
         }
 
-        async function fetchOutdoorAdafruitHistory({ startDate, endDate }) {
-            const feed = OUTDOOR_FEEDS.find(f => f.id === 'outdoor.temperature');
-            if (!feed) return [];
-            const entries = [];
-            let nextEndTime = endDate instanceof Date ? endDate.getTime() : Date.now();
-            const rangeStart = startDate instanceof Date ? startDate.getTime() : null;
-            let guard = 0;
-            while (guard < 500) {
-                const params = new URLSearchParams({ limit: TEMPERATURE_HISTORY_CHUNK });
-                params.set('end_time', new Date(nextEndTime).toISOString());
-                const url = `${feedApiBase(feed.id)}/feeds/${encodeURIComponent(feed.id)}/data?${params.toString()}`;
-                let response;
-                try {
-                    response = await fetch(url, { cache: 'no-store' });
-                } catch (e) {
-                    break;
-                }
-                if (!response.ok) break;
-                const raw = await response.json();
-                if (!Array.isArray(raw) || !raw.length) break;
-                const chunk = raw.map(entry => {
-                    const value = Number.parseFloat(entry.value);
-                    const timestamp = Date.parse(entry.created_at ?? entry.createdAt);
-                    if (!Number.isFinite(value) || Number.isNaN(timestamp)) return null;
-                    return { value, timestamp, wind_kph: null };
-                }).filter(Boolean);
-                if (!chunk.length) break;
-                entries.push(...chunk);
-                const oldestTs = chunk.reduce((acc, e) => Math.min(acc, e.timestamp), Number.POSITIVE_INFINITY);
-                if (!Number.isFinite(oldestTs)) break;
-                nextEndTime = oldestTs - 1000;
-                if (rangeStart && oldestTs <= rangeStart) break;
-                guard++;
-            }
-            return entries
-                .filter(e => !rangeStart || e.timestamp >= rangeStart)
-                .sort((a, b) => a.timestamp - b.timestamp);
-        }
+
 
         function normalizeOutdoorSamples(samples) {
             if (!Array.isArray(samples)) {
@@ -1820,30 +1765,21 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
             dom.refresh.disabled = true;
 
             try {
-                const [feeds, airthingsFeeds, outdoorFeeds, weather, temperatureHistory, bedroomHistory] = await Promise.all([
-                    Promise.all(FEEDS.map(feed => fetchFeedData(feed))),
-                    Promise.all(AIRTHINGS_FEEDS.map(feed => fetchFeedData(feed))),
-                    Promise.all(OUTDOOR_FEEDS.map(feed => fetchFeedData(feed))),
+                const allFeedDefs = [...FEEDS, ...AIRTHINGS_FEEDS, ...OUTDOOR_FEEDS];
+                const [allFeeds, weather, temperatureHistory, bedroomHistory] = await Promise.all([
+                    fetchFeedsBatch(allFeedDefs),
                     fetchWeatherData(),
-                    fetchTemperatureHistory({
-                        limit: TEMPERATURE_HISTORY_LIMIT,
-                        startDate: resolveHistoryStart()
-                    }),
+                    fetchTemperatureHistory({ startDate: resolveHistoryStart() }),
                     fetchBedroomTemperatureHistory({ startDate: resolveHistoryStart() })
                 ]);
-                latestFeeds = feeds;
-                latestAirthingsFeeds = airthingsFeeds;
-                latestOutdoorFeeds = outdoorFeeds;
+                latestFeeds = allFeeds.slice(0, FEEDS.length);
+                latestAirthingsFeeds = allFeeds.slice(FEEDS.length, FEEDS.length + AIRTHINGS_FEEDS.length);
+                latestOutdoorFeeds = allFeeds.slice(FEEDS.length + AIRTHINGS_FEEDS.length);
                 latestWeather = weather;
                 latestHistory = temperatureHistory;
-                const { timeline } = await refreshHeatHistoryContext(temperatureHistory);
-                updateDashboard(feeds, weather, temperatureHistory);
-                updateAirthings(airthingsFeeds);
-                updateOutdoor(outdoorFeeds);
-                overlayBedroomOnTemperatureChart(bedroomHistory);
-                overlayOutdoorOnTemperatureChart(outdoorFeeds.find(f => f.id === 'outdoor.temperature'));
-                updateHeatHistory(feeds.find(feed => feed.id === 'home.temperature'), temperatureHistory, timeline, bedroomHistory);
-                dom.status.textContent = `Updated ${formatDateTime(new Date())} · ${USERNAME} · Last ${DATA_LIMIT} points`;
+                latestBedroomHistory = bedroomHistory;
+                await refreshHeatHistoryContext(temperatureHistory);
+                renderAll();
             } catch (error) {
                 console.error(error);
                 dom.status.textContent = `Unable to load sensor data: ${error.message}`;
@@ -1852,40 +1788,107 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
             }
         }
 
-        async function fetchFeedData(feed) {
-            const limit = feed.dataLimit || DATA_LIMIT;
-            const url = `${feedApiBase(feed.id)}/feeds/${encodeURIComponent(feed.id)}/data?limit=${limit}`;
-            try {
-                const response = await fetch(url, { cache: 'no-store' });
-                if (response.status === 404) {
-                    throw new Error('Feed not found or not public');
+        // Draw everything from the latest in-memory state (used by full refreshes and live readings).
+        function renderAll() {
+            if (!latestFeeds) return;
+            updateDashboard(latestFeeds, latestWeather, latestHistory);
+            updateAirthings(latestAirthingsFeeds || []);
+            updateOutdoor(latestOutdoorFeeds || []);
+            if (latestBedroomHistory) overlayBedroomOnTemperatureChart(latestBedroomHistory);
+            overlayOutdoorOnTemperatureChart((latestOutdoorFeeds || []).find(f => f.id === 'outdoor.temperature'));
+            updateHeatHistory(latestFeeds.find(feed => feed.id === 'home.temperature'), latestHistory, latestHeatTimeline, latestBedroomHistory);
+            renderStatus();
+        }
+
+        function renderStatus() {
+            if (!dom.status) return;
+            const newest = [...(latestFeeds || []), ...(latestAirthingsFeeds || []), ...(latestOutdoorFeeds || [])]
+                .map(feed => feed.data && feed.data[0] ? Date.parse(feed.data[0].createdAt) : NaN)
+                .filter(Number.isFinite)
+                .reduce((a, b) => Math.max(a, b), 0);
+            const when = newest ? formatTime(newest) : '—';
+            const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+            dom.status.textContent = offline
+                ? `Offline · showing readings up to ${when}`
+                : liveConnected
+                    ? `Live · last reading ${when}`
+                    : `Updated ${formatDateTime(new Date())} · last reading ${when}`;
+            document.body.classList.toggle('is-live', liveConnected && !offline);
+            document.body.classList.toggle('is-offline', offline);
+        }
+
+        // ---- Live stream: each stored reading is pushed by the hub and drawn within ~1.5s.
+        function handleLiveReading(reading) {
+            for (const list of [latestFeeds, latestAirthingsFeeds, latestOutdoorFeeds]) {
+                const feed = Array.isArray(list) ? list.find(f => f.id === reading.feed) : null;
+                if (!feed) continue;
+                const value = feedAdjuster(feed)(Number(reading.value));
+                if (!Number.isFinite(value)) return;
+                const data = Array.isArray(feed.data) ? feed.data : [];
+                if (data[0] && data[0].createdAt === reading.created_at) return;
+                data.unshift({ value, createdAt: reading.created_at });
+                const limit = feed.dataLimit || DATA_LIMIT;
+                if (data.length > limit) data.length = limit;
+                feed.data = data;
+                delete feed.error;
+                if (feed.id === 'home.temperature' && Array.isArray(latestHistory)) {
+                    latestHistory.push({ value, timestamp: Date.parse(reading.created_at) });
                 }
-                if (!response.ok) {
-                    throw new Error(`Request failed (${response.status})`);
-                }
-
-                const raw = await response.json();
-                const adjustValue = typeof feed.adjust === 'function'
-                    ? feed.adjust
-                    : (value => value + (typeof feed.offset === 'number' ? feed.offset : 0));
-
-                const data = Array.isArray(raw)
-                    ? raw.map(entry => {
-                        const rawValue = Number.parseFloat(entry.value);
-                        if (!Number.isFinite(rawValue)) {
-                            return null;
-                        }
-                        const adjusted = adjustValue(rawValue);
-                        return Number.isFinite(adjusted)
-                            ? { value: adjusted, createdAt: entry.created_at }
-                            : null;
-                    }).filter(Boolean)
-                    : [];
-
-                return { ...feed, data };
-            } catch (error) {
-                return { ...feed, data: [], error: error.message };
+                scheduleLiveRender();
+                return;
             }
+        }
+
+        function scheduleLiveRender() {
+            if (liveRenderTimer) return;
+            liveRenderTimer = setTimeout(() => {
+                liveRenderTimer = null;
+                renderAll();
+            }, 1500);
+        }
+
+        function startLiveStream() {
+            if (!liveStream) {
+                liveStream = new SensorHub.LiveStream({
+                    onReading: handleLiveReading,
+                    onStatus: connected => {
+                        liveConnected = connected;
+                        scheduleRefresh();
+                        renderStatus();
+                    }
+                });
+            }
+            liveStream.start();
+        }
+
+        function stopLiveStream() {
+            if (liveStream) liveStream.stop();
+        }
+
+        function feedAdjuster(feed) {
+            return typeof feed.adjust === 'function'
+                ? feed.adjust
+                : (value => value + (typeof feed.offset === 'number' ? feed.offset : 0));
+        }
+
+        // Latest-N readings for many feeds in a single request.
+        async function fetchFeedsBatch(feedDefs) {
+            try {
+                const result = await SensorHub.batch(feedDefs.map(feed => ({ id: feed.id, limit: feed.dataLimit || DATA_LIMIT })));
+                return feedDefs.map(feed => {
+                    const adjust = feedAdjuster(feed);
+                    const data = (result[feed.id] || [])
+                        .map(entry => ({ value: adjust(entry.value), createdAt: entry.createdAt }))
+                        .filter(entry => Number.isFinite(entry.value));
+                    return { ...feed, data };
+                });
+            } catch (error) {
+                return feedDefs.map(feed => ({ ...feed, data: [], error: error.message }));
+            }
+        }
+
+        async function fetchFeedData(feed) {
+            return (await fetchFeedsBatch([feed]))[0];
         }
 
         async function fetchWeatherData() {
@@ -1931,217 +1934,47 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
         async function fetchBedroomTemperatureHistory({ startDate } = {}) {
             const feed = AIRTHINGS_FEEDS.find(f => f.id === 'bedroom.temperature');
             if (!feed) return [];
-            let rangeStart = null;
-            if (startDate instanceof Date && !Number.isNaN(startDate.getTime())) {
-                rangeStart = new Date(startDate);
+            const start = startDate instanceof Date && !Number.isNaN(startDate.getTime())
+                ? startDate
+                : new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+            try {
+                const adjust = feedAdjuster(feed);
+                const points = await SensorHub.history(feed.id, { start });
+                const data = points
+                    .map(point => ({ value: adjust(point.value), createdAt: new Date(point.timestamp).toISOString() }))
+                    .filter(entry => Number.isFinite(entry.value));
+                return { ...feed, data };
+            } catch (error) {
+                console.warn('Bedroom history request failed', error);
+                return { ...feed, data: [] };
             }
-            const now = Date.now();
-            const spanMs = rangeStart ? Math.max(0, now - rangeStart.getTime()) : 0;
-            const spanDays = rangeStart ? Math.max(1, Math.ceil(spanMs / (24 * 60 * 60 * 1000))) : 7;
-            const targetSamples = Math.min(spanDays * DATA_LIMIT, TEMPERATURE_HISTORY_MAX_POINTS);
-            const adjustValue = typeof feed.adjust === 'function'
-                ? feed.adjust
-                : (value => value + (typeof feed.offset === 'number' ? feed.offset : 0));
-            const entries = [];
-            let nextEndTime = now;
-            let guard = 0;
-            while (entries.length < targetSamples && guard < 500) {
-                const remaining = targetSamples - entries.length;
-                if (remaining <= 0) break;
-                const chunkLimit = Math.min(TEMPERATURE_HISTORY_CHUNK, remaining);
-                const params = new URLSearchParams({ limit: chunkLimit });
-                params.set('end_time', new Date(nextEndTime).toISOString());
-                const url = `${feedApiBase(feed.id)}/feeds/${encodeURIComponent(feed.id)}/data?${params.toString()}`;
-                let response;
-                try {
-                    response = await fetch(url, { cache: 'no-store' });
-                } catch (networkError) {
-                    console.warn('Bedroom history request failed', networkError);
-                    break;
-                }
-                if (!response.ok) break;
-                const raw = await response.json();
-                if (!Array.isArray(raw) || !raw.length) break;
-                const chunk = raw
-                    .map(entry => {
-                        const rawValue = Number.parseFloat(entry.value);
-                        if (!Number.isFinite(rawValue)) return null;
-                        const adjusted = adjustValue(rawValue);
-                        return Number.isFinite(adjusted) ? { value: adjusted, createdAt: entry.created_at } : null;
-                    })
-                    .filter(Boolean);
-                if (!chunk.length) break;
-                entries.push(...chunk);
-                const oldestTs = chunk.reduce((acc, e) => Math.min(acc, Date.parse(e.createdAt)), Number.POSITIVE_INFINITY);
-                if (!Number.isFinite(oldestTs)) break;
-                nextEndTime = oldestTs - 1000;
-                if (rangeStart && oldestTs <= rangeStart.getTime()) break;
-                guard += 1;
-            }
-            const filtered = entries
-                .filter(e => !rangeStart || Date.parse(e.createdAt) >= rangeStart.getTime())
-                .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
-            return { ...feed, data: filtered };
         }
 
-        async function fetchTemperatureHistory({ limit = TEMPERATURE_HISTORY_LIMIT, startDate } = {}) {
+        async function fetchTemperatureHistory({ startDate } = {}) {
             const feed = FEEDS.find(item => item.id === 'home.temperature');
             if (!feed) {
                 return [];
             }
-            const baseStart = TEMPERATURE_HISTORY_START instanceof Date && !Number.isNaN(TEMPERATURE_HISTORY_START.getTime())
-                ? new Date(TEMPERATURE_HISTORY_START)
-                : null;
-            let rangeStart = baseStart;
-            if (startDate instanceof Date && !Number.isNaN(startDate.getTime())) {
-                rangeStart = baseStart
-                    ? new Date(Math.max(baseStart.getTime(), startDate.getTime()))
-                    : new Date(startDate);
-            }
-            const adjustValue = typeof feed.adjust === 'function'
-                ? feed.adjust
-                : (value => value + (typeof feed.offset === 'number' ? feed.offset : 0));
-            const baseLimit = Number.isFinite(limit) ? Math.max(DATA_LIMIT, Math.floor(limit)) : TEMPERATURE_HISTORY_LIMIT;
-            const now = Date.now();
-            const samplesPerDay = DATA_LIMIT;
-            const spanMs = rangeStart ? Math.max(0, now - rangeStart.getTime()) : 0;
-            const spanDays = rangeStart ? Math.max(1, Math.ceil(spanMs / (24 * 60 * 60 * 1000))) : 0;
-            const targetSamples = rangeStart
-                ? Math.max(baseLimit, Math.min(TEMPERATURE_HISTORY_MAX_POINTS, spanDays * samplesPerDay))
-                : Math.min(baseLimit, TEMPERATURE_HISTORY_MAX_POINTS);
-
-            const serverHistory = await fetchServerSideHistory({
-                limit: targetSamples,
-                startDate: rangeStart,
-                adjustValue
-            });
-            if (Array.isArray(serverHistory) && serverHistory.length) {
-                return serverHistory;
-            }
-
-            const entries = [];
-            let nextEndTime = Date.now();
-            let guard = 0;
-
-            while (entries.length < targetSamples && guard < 500) {
-                const remaining = targetSamples - entries.length;
-                if (remaining <= 0) {
-                    break;
-                }
-                const chunkLimit = Math.min(TEMPERATURE_HISTORY_CHUNK, remaining);
-                const params = new URLSearchParams({ limit: chunkLimit });
-                if (nextEndTime) {
-                    params.set('end_time', new Date(nextEndTime).toISOString());
-                }
-                const url = `${feedApiBase(feed.id)}/feeds/${encodeURIComponent(feed.id)}/data?${params.toString()}`;
-                let response;
-                try {
-                    response = await fetch(url, { cache: 'no-store' });
-                } catch (networkError) {
-                    console.warn('Temperature history request failed', networkError);
-                    break;
-                }
-                if (response.status === 404) {
-                    console.warn('Temperature feed not found for history fetch');
-                    break;
-                }
-                if (!response.ok) {
-                    console.warn(`Temperature history chunk failed (${response.status})`);
-                    break;
-                }
-                const raw = await response.json();
-                if (!Array.isArray(raw) || !raw.length) {
-                    break;
-                }
-                const chunk = raw
-                    .map(entry => {
-                        const rawValue = Number.parseFloat(entry.value);
-                        const timestamp = Date.parse(entry.created_at ?? entry.createdAt);
-                        if (!Number.isFinite(rawValue) || Number.isNaN(timestamp)) {
-                            return null;
-                        }
-                        const adjusted = adjustValue(rawValue);
-                        return Number.isFinite(adjusted)
-                            ? { value: adjusted, timestamp }
-                            : null;
-                    })
-                    .filter(Boolean);
-                if (!chunk.length) {
-                    break;
-                }
-                entries.push(...chunk);
-                const oldestTs = chunk.reduce((acc, entry) => Math.min(acc, entry.timestamp), Number.POSITIVE_INFINITY);
-                if (!Number.isFinite(oldestTs)) {
-                    break;
-                }
-                nextEndTime = oldestTs - 1000;
-                if (rangeStart && oldestTs <= rangeStart.getTime()) {
-                    break;
-                }
-                guard += 1;
-            }
-
-            if (!entries.length) {
+            const baseStart = TEMPERATURE_HISTORY_START;
+            let rangeStart = startDate instanceof Date && !Number.isNaN(startDate.getTime())
+                ? new Date(Math.max(baseStart.getTime(), startDate.getTime()))
+                : new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+            try {
+                const adjust = feedAdjuster(feed);
+                const points = await SensorHub.history(feed.id, { start: rangeStart });
+                const history = points
+                    .map(point => ({ value: adjust(point.value), timestamp: point.timestamp }))
+                    .filter(entry => Number.isFinite(entry.value));
+                return history.length > TEMPERATURE_HISTORY_MAX_POINTS
+                    ? history.slice(history.length - TEMPERATURE_HISTORY_MAX_POINTS)
+                    : history;
+            } catch (error) {
+                console.warn('Temperature history request failed', error);
                 return [];
             }
-
-            const filtered = entries
-                .filter(entry => !rangeStart || entry.timestamp >= rangeStart.getTime())
-                .sort((a, b) => a.timestamp - b.timestamp);
-            const maxReturn = Math.min(targetSamples, TEMPERATURE_HISTORY_MAX_POINTS);
-            if (filtered.length > maxReturn) {
-                return filtered.slice(filtered.length - maxReturn);
-            }
-            return filtered;
         }
 
-        async function fetchServerSideHistory({ limit, startDate, adjustValue }) {
-            if (!HISTORY_API_ENDPOINT) {
-                return null;
-            }
-            const params = new URLSearchParams();
-            if (Number.isFinite(limit)) {
-                params.set('limit', String(limit));
-            }
-            if (startDate instanceof Date && !Number.isNaN(startDate.getTime())) {
-                params.set('start', startDate.toISOString());
-            }
-            const url = `${HISTORY_API_ENDPOINT}${params.toString() ? `?${params.toString()}` : ''}`;
-            try {
-                const response = await fetch(url, { cache: 'no-store' });
-                if (!response.ok) {
-                    throw new Error('History endpoint unavailable');
-                }
-                const payload = await response.json();
-                const points = Array.isArray(payload?.points)
-                    ? payload.points
-                    : Array.isArray(payload)
-                        ? payload
-                        : [];
-                if (!points.length) {
-                    return null;
-                }
-                return points
-                    .map(point => {
-                        const rawValue = Number(point.value);
-                        const timestamp = typeof point.timestamp === 'number'
-                            ? point.timestamp
-                            : Date.parse(point.timestamp);
-                        if (!Number.isFinite(rawValue) || Number.isNaN(timestamp)) {
-                            return null;
-                        }
-                        const adjusted = adjustValue(rawValue);
-                        return Number.isFinite(adjusted)
-                            ? { value: adjusted, timestamp }
-                            : null;
-                    })
-                    .filter(Boolean)
-                    .sort((a, b) => a.timestamp - b.timestamp);
-            } catch (error) {
-                console.warn('History API failed; falling back to Adafruit public data.', error);
-                return null;
-            }
-        }
+
 
         function updateDashboard(feeds, weather, temperatureHistory) {
             const latestPayload = buildLatestPayload(feeds);
@@ -2353,7 +2186,7 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
         }
 
         async function refreshWindLive() {
-            if (document.hidden || !dom.outdoorGrid) return;
+            if (document.hidden || !dom.outdoorGrid || liveConnected) return;
             const feedDef = OUTDOOR_FEEDS.find(f => f.customCard === 'wind');
             if (!feedDef) return;
             const feed = await fetchFeedData(feedDef);
