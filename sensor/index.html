@@ -1077,7 +1077,7 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
         // Self-hosted sensor hub on Rodney (Adafruit-compatible, read-only, via Tailscale Funnel).
         // Groups listed here are read from the hub; the rest still come from Adafruit IO until migrated.
         const SENSOR_HUB_API = 'https://stonehedge.tail2c6181.ts.net/sensors/api/v2/sblackt';
-        const HUB_GROUPS = new Set(['bedroom', 'home']);
+        const HUB_GROUPS = new Set(['bedroom', 'home', 'outdoor']);
         function feedApiBase(feedId) {
             const group = String(feedId).split('.')[0];
             return HUB_GROUPS.has(group)
