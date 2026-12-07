@@ -332,6 +332,85 @@
             background: linear-gradient(135deg, rgba(127, 29, 29, 0.95) 0%, rgba(185, 28, 28, 0.95) 100%);
         }
 
+        /* Live wind card */
+        .wind-card {
+            background: linear-gradient(135deg, #0c4a6e 0%, #0369a1 55%, #0e7490 100%);
+            gap: 0.9rem;
+        }
+        .wind-card.wind-card--strong {
+            background: linear-gradient(135deg, #1e1b4b 0%, #3730a3 55%, #6d28d9 100%);
+        }
+        @media (min-width: 720px) {
+            .wind-card { grid-column: span 2; }
+        }
+        .wind-live {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            font-size: 0.75rem;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            opacity: 0.85;
+        }
+        .wind-live__dot {
+            width: 0.55rem;
+            height: 0.55rem;
+            border-radius: 50%;
+            background: #4ade80;
+            box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.7);
+            animation: wind-pulse 2s infinite;
+        }
+        .wind-live--stale .wind-live__dot {
+            background: #94a3b8;
+            animation: none;
+            box-shadow: none;
+        }
+        @keyframes wind-pulse {
+            0% { box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.7); }
+            70% { box-shadow: 0 0 0 0.5rem rgba(74, 222, 128, 0); }
+            100% { box-shadow: 0 0 0 0 rgba(74, 222, 128, 0); }
+        }
+        .wind-beaufort {
+            font-size: 1rem;
+            font-weight: 600;
+            opacity: 0.95;
+        }
+        .wind-stats {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 1.25rem;
+        }
+        .wind-stat {
+            display: grid;
+            gap: 0.1rem;
+        }
+        .wind-stat__label {
+            font-size: 0.7rem;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            opacity: 0.75;
+        }
+        .wind-stat__value {
+            font-size: 1.15rem;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+        }
+        .wind-spark {
+            width: 100%;
+            height: 64px;
+            display: block;
+        }
+        .wind-spark__raw { fill: none; stroke: rgba(255, 255, 255, 0.35); stroke-width: 1; }
+        .wind-spark__area { fill: rgba(255, 255, 255, 0.10); stroke: none; }
+        .wind-spark__avg { fill: none; stroke: #f8fafc; stroke-width: 2; stroke-linejoin: round; }
+        .wind-spark__axis {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.7rem;
+            opacity: 0.7;
+            margin-top: -0.5rem;
+        }
+
         .detail-grid {
             display: grid;
             grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -995,6 +1074,16 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
     <script>
         const REFRESH_INTERVAL = 60000;
         const USERNAME = 'sblackt';
+        // Self-hosted sensor hub on Rodney (Adafruit-compatible, read-only, via Tailscale Funnel).
+        // Groups listed here are read from the hub; the rest still come from Adafruit IO until migrated.
+        const SENSOR_HUB_API = 'https://stonehedge.tail2c6181.ts.net/sensors/api/v2/sblackt';
+        const HUB_GROUPS = new Set(['bedroom']);
+        function feedApiBase(feedId) {
+            const group = String(feedId).split('.')[0];
+            return HUB_GROUPS.has(group)
+                ? SENSOR_HUB_API
+                : `https://io.adafruit.com/api/v2/${encodeURIComponent(USERNAME)}`;
+        }
         const DATA_LIMIT = 288;
         const HISTORY_DAYS = 7;
         const TEMPERATURE_HISTORY_MAX_POINTS = 60000;
@@ -1247,8 +1336,10 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
             },
             {
                 id: 'outdoor.wind-speed',
-                name: 'Wind Speed',
+                name: 'Wind',
                 unit: 'km/h',
+                dataLimit: 180,
+                customCard: 'wind',
                 preferLower: true,
                 showCard: true,
                 showDetail: false,
@@ -1315,6 +1406,20 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
 
         const charts = new Map();
         let refreshTimer = null;
+        // ---- Live wind ----
+        const WIND_LIVE_INTERVAL = 30000;      // wind-only poll; sensor posts ~every 63s
+        const WIND_AVG_WINDOW_MS = 10 * 60000; // WMO-style 10-min mean + gust
+        const WIND_SPARK_WINDOW_MS = 2 * 3600000;
+        const WIND_STALE_MS = 5 * 60000;
+        const BEAUFORT = [
+            [1, 'Calm', '🍃'], [6, 'Light air', '🍃'], [12, 'Light breeze', '🍃'],
+            [20, 'Gentle breeze', '🌬️'], [29, 'Moderate breeze', '🌬️'], [39, 'Fresh breeze', '💨'],
+            [50, 'Strong breeze', '💨'], [62, 'Near gale', '💨'], [75, 'Gale', '🌪️'],
+            [89, 'Strong gale', '🌪️'], [103, 'Storm', '🌪️'], [118, 'Violent storm', '🌪️'],
+            [Infinity, 'Hurricane force', '🌀']
+        ];
+        let windLiveTimer = null;
+        let latestWindFeed = null;
         let activeView = 'dashboard';
         let latestWeather = null;
         let latestFeeds = null;
@@ -1349,6 +1454,7 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
             }
             requestData(true);
             scheduleRefresh();
+            startWindLive();
             document.addEventListener('visibilitychange', handleVisibilityChange);
         }
 
@@ -1622,7 +1728,7 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
             while (guard < 500) {
                 const params = new URLSearchParams({ limit: TEMPERATURE_HISTORY_CHUNK });
                 params.set('end_time', new Date(nextEndTime).toISOString());
-                const url = `https://io.adafruit.com/api/v2/${encodeURIComponent(USERNAME)}/feeds/${encodeURIComponent(feed.id)}/data?${params.toString()}`;
+                const url = `${feedApiBase(feed.id)}/feeds/${encodeURIComponent(feed.id)}/data?${params.toString()}`;
                 let response;
                 try {
                     response = await fetch(url, { cache: 'no-store' });
@@ -1745,7 +1851,7 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
 
         async function fetchFeedData(feed) {
             const limit = feed.dataLimit || DATA_LIMIT;
-            const url = `https://io.adafruit.com/api/v2/${encodeURIComponent(USERNAME)}/feeds/${encodeURIComponent(feed.id)}/data?limit=${limit}`;
+            const url = `${feedApiBase(feed.id)}/feeds/${encodeURIComponent(feed.id)}/data?limit=${limit}`;
             try {
                 const response = await fetch(url, { cache: 'no-store' });
                 if (response.status === 404) {
@@ -1842,7 +1948,7 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
                 const chunkLimit = Math.min(TEMPERATURE_HISTORY_CHUNK, remaining);
                 const params = new URLSearchParams({ limit: chunkLimit });
                 params.set('end_time', new Date(nextEndTime).toISOString());
-                const url = `https://io.adafruit.com/api/v2/${encodeURIComponent(USERNAME)}/feeds/${encodeURIComponent(feed.id)}/data?${params.toString()}`;
+                const url = `${feedApiBase(feed.id)}/feeds/${encodeURIComponent(feed.id)}/data?${params.toString()}`;
                 let response;
                 try {
                     response = await fetch(url, { cache: 'no-store' });
@@ -1924,7 +2030,7 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
                 if (nextEndTime) {
                     params.set('end_time', new Date(nextEndTime).toISOString());
                 }
-                const url = `https://io.adafruit.com/api/v2/${encodeURIComponent(USERNAME)}/feeds/${encodeURIComponent(feed.id)}/data?${params.toString()}`;
+                const url = `${feedApiBase(feed.id)}/feeds/${encodeURIComponent(feed.id)}/data?${params.toString()}`;
                 let response;
                 try {
                     response = await fetch(url, { cache: 'no-store' });
@@ -2107,11 +2213,155 @@ window.STONEHEDGE_OUTDOOR_URL = window.STONEHEDGE_OUTDOOR_URL
             feeds.forEach(feed => {
                 if (!feed || !feed.id) return;
                 seen.add(feed.id);
-                if (feed.showCard !== false) {
+                if (feed.customCard === 'wind') {
+                    renderWindCard(feed, dom.outdoorGrid);
+                } else if (feed.showCard !== false) {
                     renderMetricCard(feed, dom.outdoorGrid);
                 }
             });
             removeStaleCards(dom.outdoorGrid, seen, 'card');
+        }
+
+
+        function beaufortFor(kph) {
+            for (let i = 0; i < BEAUFORT.length; i++) {
+                if (kph < BEAUFORT[i][0]) {
+                    return { force: i, label: BEAUFORT[i][1], emoji: BEAUFORT[i][2] };
+                }
+            }
+            return { force: 12, label: 'Hurricane force', emoji: '🌀' };
+        }
+
+        function windSamples(data) {
+            return (data || [])
+                .map(entry => ({ t: new Date(entry.createdAt).getTime(), v: entry.value }))
+                .filter(p => Number.isFinite(p.t) && Number.isFinite(p.v))
+                .sort((a, b) => a.t - b.t);
+        }
+
+        function rollingMean(samples, windowMs) {
+            const out = [];
+            let start = 0;
+            let sum = 0;
+            for (let i = 0; i < samples.length; i++) {
+                sum += samples[i].v;
+                while (samples[i].t - samples[start].t > windowMs) {
+                    sum -= samples[start].v;
+                    start++;
+                }
+                out.push({ t: samples[i].t, v: sum / (i - start + 1) });
+            }
+            return out;
+        }
+
+        function buildWindSparkline(samples, now) {
+            const W = 600;
+            const H = 64;
+            const from = now - WIND_SPARK_WINDOW_MS;
+            const recent = samples.filter(p => p.t >= from);
+            if (recent.length < 2) {
+                return '';
+            }
+            const avg = rollingMean(samples, WIND_AVG_WINDOW_MS).filter(p => p.t >= from);
+            const maxV = Math.max(10, ...recent.map(p => p.v)) * 1.1;
+            const x = t => ((t - from) / WIND_SPARK_WINDOW_MS) * W;
+            const y = v => H - 2 - (v / maxV) * (H - 4);
+            const path = pts => pts.map((p, i) => `${i ? 'L' : 'M'}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join('');
+            const avgPath = path(avg);
+            const area = avg.length
+                ? `${avgPath}L${x(avg[avg.length - 1].t).toFixed(1)},${H}L${x(avg[0].t).toFixed(1)},${H}Z`
+                : '';
+            return `<svg class="wind-spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Wind over the last 2 hours">
+                <path class="wind-spark__area" d="${area}"></path>
+                <path class="wind-spark__raw" d="${path(recent)}" vector-effect="non-scaling-stroke"></path>
+                <path class="wind-spark__avg" d="${avgPath}" vector-effect="non-scaling-stroke"></path>
+            </svg>`;
+        }
+
+        function renderWindCard(feed, gridEl) {
+            latestWindFeed = feed;
+            const { id, name, unit, error } = feed;
+            let card = gridEl.querySelector(`[data-feed-id="${id}"]`);
+            if (!card) {
+                card = document.createElement('article');
+                card.className = 'metric-card wind-card';
+                card.dataset.feedId = id;
+                card.innerHTML = `
+                    <span class="metric-emoji" aria-hidden="true"></span>
+                    <div class="metric-title">
+                        <span class="metric-name">${escapeHtml(name || id)}</span>
+                        <span class="wind-live"><span class="wind-live__dot"></span><span class="wind-live__text">Live</span></span>
+                    </div>
+                    <div class="metric-value">
+                        <span class="metric-number">--</span>
+                        <span class="metric-unit">${unit ? escapeHtml(unit) : ''}</span>
+                    </div>
+                    <span class="wind-beaufort"></span>
+                    <div class="wind-stats">
+                        <div class="wind-stat"><span class="wind-stat__label">Gust · 10 min</span><span class="wind-stat__value wind-gust">--</span></div>
+                        <div class="wind-stat"><span class="wind-stat__label">Now</span><span class="wind-stat__value wind-now">--</span></div>
+                        <div class="wind-stat"><span class="wind-stat__label">Peak · 2 h</span><span class="wind-stat__value wind-peak">--</span></div>
+                    </div>
+                    <div class="wind-spark-wrap"></div>
+                    <div class="wind-spark__axis"><span>2 h ago</span><span>10-min average · raw readings</span><span>now</span></div>
+                    <span class="metric-error"></span>
+                `;
+                gridEl.appendChild(card);
+            }
+            const q = sel => card.querySelector(sel);
+            const liveEl = q('.wind-live');
+            const errorEl = q('.metric-error');
+            const samples = windSamples(feed.data);
+
+            if (error || !samples.length) {
+                errorEl.textContent = error || 'No wind readings yet.';
+                q('.metric-number').textContent = '--';
+                liveEl.classList.add('wind-live--stale');
+                q('.wind-live__text').textContent = 'Offline';
+                return;
+            }
+            errorEl.textContent = '';
+
+            const now = Date.now();
+            const latest = samples[samples.length - 1];
+            const windowRef = Math.max(latest.t, now - WIND_STALE_MS);
+            const lastTen = samples.filter(p => p.t >= windowRef - WIND_AVG_WINDOW_MS);
+            const tenMin = lastTen.length ? lastTen : [latest];
+            const mean = tenMin.reduce((a, p) => a + p.v, 0) / tenMin.length;
+            const gust = Math.max(...tenMin.map(p => p.v));
+            const twoHour = samples.filter(p => p.t >= now - WIND_SPARK_WINDOW_MS);
+            const peak = twoHour.length ? twoHour.reduce((a, p) => (p.v > a.v ? p : a)) : latest;
+            const bft = beaufortFor(mean);
+
+            q('.metric-number').textContent = formatNumber(mean);
+            q('.metric-emoji').textContent = bft.emoji;
+            q('.wind-beaufort').textContent = `${bft.label} · Force ${bft.force}`;
+            q('.wind-gust').textContent = `${formatNumber(gust)} ${unit}`;
+            q('.wind-now').textContent = `${formatNumber(latest.v)} ${unit}`;
+            q('.wind-peak').textContent = `${formatNumber(peak.v)} ${unit} @ ${formatTime(peak.t)}`;
+            q('.wind-spark-wrap').innerHTML = buildWindSparkline(samples, now);
+            card.classList.toggle('wind-card--strong', bft.force >= 6);
+
+            const stale = now - latest.t > WIND_STALE_MS;
+            liveEl.classList.toggle('wind-live--stale', stale);
+            q('.wind-live__text').textContent = stale
+                ? `Last ${formatTime(latest.t)}`
+                : `Live · ${formatTime(latest.t)}`;
+        }
+
+        async function refreshWindLive() {
+            if (document.hidden || !dom.outdoorGrid) return;
+            const feedDef = OUTDOOR_FEEDS.find(f => f.customCard === 'wind');
+            if (!feedDef) return;
+            const feed = await fetchFeedData(feedDef);
+            // keep showing the last good data if a single poll fails
+            if (feed.error && latestWindFeed && !latestWindFeed.error) return;
+            renderWindCard(feed, dom.outdoorGrid);
+        }
+
+        function startWindLive() {
+            clearInterval(windLiveTimer);
+            windLiveTimer = setInterval(refreshWindLive, WIND_LIVE_INTERVAL);
         }
 
         function overlayOutdoorOnTemperatureChart(outdoorFeed) {
